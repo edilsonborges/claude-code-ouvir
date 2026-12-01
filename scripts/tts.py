@@ -136,24 +136,54 @@ def ultima_msg(sid):
 
 # ---------------------------------------------------------------- texto
 
-def limpar(t):
-    """Markdown vira texto corrido, que soa natural quando lido."""
-    t = re.sub(r"```.*?```", "\nTrecho de código omitido.\n", t, flags=re.S)
-    linhas = []
+INICIO_DE_BLOCO = re.compile(r"\s*([-*+]\s|\d+[.)]\s|#{1,6}\s|>|\|)")
+TITULO_EM_NEGRITO = re.compile(r"\*\*[^*]+\*\*:?")
+
+
+def juntar_blocos(t):
+    """Desfaz as quebras de linha "moles" e devolve um bloco por unidade de texto.
+
+    Em markdown, uma quebra de linha simples vale um espaço: o texto foi
+    quebrado para caber na tela, não para pausar. Pausa de verdade vem da
+    estrutura: linha em branco, item de lista, título, linha de tabela,
+    citação ou uma linha só com um título em negrito.
+    """
+    blocos, atual = [], ""
     for linha in t.splitlines():
         s = linha.strip()
         if not s:
-            continue
-        if "-" in s and re.fullmatch(r"\|?[\s:|-]+\|?", s):
+            if atual:
+                blocos.append(atual)
+            atual = ""
+        elif s.startswith(">") and atual.startswith(">"):
+            atual += " " + s.lstrip("> ")  # citação em várias linhas
+        elif (not atual or INICIO_DE_BLOCO.match(linha)
+              or atual.startswith(("|", "#")) or TITULO_EM_NEGRITO.fullmatch(atual)):
+            if atual:
+                blocos.append(atual)
+            atual = s
+        else:
+            atual += " " + s  # continuação da mesma frase
+    if atual:
+        blocos.append(atual)
+    return blocos
+
+
+def limpar(t):
+    """Markdown vira texto corrido, que soa natural quando lido."""
+    t = re.sub(r"```.*?```", "\n\nTrecho de código omitido.\n\n", t, flags=re.S)
+    frases = []
+    for b in juntar_blocos(t):
+        if "-" in b and re.fullmatch(r"\|?[\s:|-]+\|?", b):
             continue  # separador de tabela |---|---|
-        if s.startswith("|"):
-            celulas = [c.strip() for c in s.strip("|").split("|")]
-            s = ", ".join(c for c in celulas if c)
-        s = re.sub(r"^#+\s*", "", s)
-        s = re.sub(r"^([-*+]|\d+\.)\s+", "", s)
-        s = re.sub(r"^>\s?", "", s)
-        linhas.append(s)
-    t = "\n".join(linhas)
+        if b.startswith("|"):
+            celulas = [c.strip() for c in b.strip("|").split("|")]
+            b = ", ".join(c for c in celulas if c)
+        b = re.sub(r"^#+\s*", "", b)
+        b = re.sub(r"^([-*+]|\d+[.)])\s+", "", b)
+        b = re.sub(r"^>\s?", "", b)
+        frases.append(b)
+    t = "\n".join(frases)
     t = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", t)
     t = re.sub(r"https?://\S+", "link", t)
     t = t.replace("**", "").replace("__", "").replace("`", "")
@@ -165,7 +195,7 @@ def limpar(t):
     t = re.sub(r"[ \t]+,", ",", t)
     t = re.sub(r",(\s*,)+", ",", t)
     t = re.sub(r"[ \t]{2,}", " ", t)
-    # ponto no fim de cada linha, para a voz fazer a pausa
+    # cada linha agora é um bloco inteiro: o ponto no fim marca a pausa estrutural
     return "\n".join(
         l if re.search(r"[.!?:;,]$", l) else l + "." for l in t.splitlines() if l.strip()
     )
