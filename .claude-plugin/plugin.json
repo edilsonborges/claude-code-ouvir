@@ -1,0 +1,13 @@
+{
+  "name": "ouvir",
+  "version": "1.0.0",
+  "description": "Ouça as respostas do Claude Code em voz alta, direto do terminal, com vozes neurais em português (edge-tts).",
+  "author": {
+    "name": "Edilson Borges",
+    "url": "https://github.com/edilsonborges"
+  },
+  "homepage": "https://github.com/edilsonborges/claude-code-ouvir",
+  "repository": "https://github.com/edilsonborges/claude-code-ouvir",
+  "license": "MIT",
+  "keywords": ["tts", "voz", "acessibilidade", "edge-tts", "pt-br"]
+}

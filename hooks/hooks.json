@@ -1,0 +1,16 @@
+{
+  "description": "Guarda a última resposta de cada sessão para o /ouvir e, com a leitura automática ligada, lê em voz alta.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/tts.py\" hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
