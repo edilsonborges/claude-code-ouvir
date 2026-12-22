@@ -1,6 +1,6 @@
 {
   "name": "ouvir",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Ouça as respostas do Claude Code em voz alta, direto do terminal, com vozes neurais em português (edge-tts).",
   "author": {
     "name": "Edilson Borges",

@@ -6,16 +6,22 @@ Faz parte do plugin "ouvir", que tem duas peças:
   automática ligada, já começa a falar;
 - o comando /ouvir lê, interrompe e configura.
 
-Motor: edge-tts (vozes neurais da Microsoft, serviço online) em streaming
-para o ffplay ou o mpv. Sem rede ou sem essas ferramentas, a leitura cai
-para a voz do sistema (say no macOS, espeak-ng no Linux).
+Motor: edge-tts (vozes neurais da Microsoft, serviço online). Com ffplay ou
+mpv o áudio toca em streaming. Sem eles, o texto é gerado em pedaços e
+tocado pelo player do sistema (pw-play ou paplay no Linux, afplay no macOS).
+Sem rede, a leitura cai para a voz do sistema (say, espeak-ng ou spd-say).
+
+Nada é instalado sem o usuário pedir. Sem edge-tts, a leitura usa a voz do
+sistema e avisa o que falta. "/ouvir instalar" mostra o que seria instalado
+(e de onde); só "/ouvir instalar sim" instala, sem sudo: uv, pipx, um
+ambiente virtual próprio em ~/.claude/ouvir/venv ou pip --user.
 
 Uso:
   tts.py hook                    hook Stop: lê o JSON do stdin
   tts.py <id_da_sessao> [acao]   chamado pelo /ouvir
   tts.py _tocar <arquivo>        processo interno, roda em segundo plano
 
-Ações: ler (padrão), parar, on, off, status, voz [NOME], vel N, texto
+Ações: ler (padrão), parar, on, off, status, instalar, voz [NOME], vel N, texto
 
 O estado fica em ~/.claude/ouvir/ (ou no diretório apontado por OUVIR_DIR).
 """
@@ -38,6 +44,8 @@ AUTO = BASE / "auto"
 FALA = BASE / "fala"
 PID = BASE / "fala.pid"
 CONF = BASE / "config.json"
+VENV = BASE / "venv"
+LOG = BASE / "erro.log"
 
 MARCA = "🔊"  # respostas ao próprio /ouvir começam com isso e não são guardadas
 PADRAO = {"voz": "pt-BR-FranciscaNeural", "vel": 10}
@@ -49,8 +57,13 @@ VOZES_CONHECIDAS = [
     "pt-PT-DuarteNeural",
 ]
 DIAS_GUARDADOS = 7
-PASTAS_EXTRAS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", str(Path.home() / ".local/bin")]
+PASTAS_EXTRAS = [p for p in (
+    os.environ.get("UV_TOOL_BIN_DIR"), os.environ.get("PIPX_BIN_DIR"), os.environ.get("XDG_BIN_HOME"),
+    "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", str(Path.home() / ".local/bin"),
+) if p]
 DEVNULL = subprocess.DEVNULL
+TAMANHO_PEDACO = 500  # caracteres por pedaço quando não há tocador de streaming
+LINHAS_DE_LOG = 50
 
 
 # ---------------------------------------------------------------- ferramentas
@@ -67,7 +80,8 @@ def achar(nome, extras=()):
 
 
 def cmd_edge():
-    b = achar("edge-tts", glob.glob("/Library/Frameworks/Python.framework/Versions/*/bin/edge-tts")
+    b = achar("edge-tts", [str(VENV / "bin" / "edge-tts")]
+              + glob.glob("/Library/Frameworks/Python.framework/Versions/*/bin/edge-tts")
               + glob.glob(str(Path.home() / "Library/Python/*/bin/edge-tts")))
     if b:
         return [b]
@@ -77,12 +91,27 @@ def cmd_edge():
 
 
 def cmd_tocador():
+    """Tocador que aceita o áudio em streaming pelo stdin."""
     ffplay = achar("ffplay")
     if ffplay:
         return [ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", "-i", "-"]
     mpv = achar("mpv")
     if mpv:
         return [mpv, "--no-video", "--really-quiet", "-"]
+    return None
+
+
+def cmd_tocador_arquivo():
+    """Tocador que só toca arquivo pronto: o texto é gerado em pedaços."""
+    afplay = achar("afplay")  # macOS
+    if afplay:
+        return [afplay]
+    pw_play = achar("pw-play")  # PipeWire (lê MP3 com libsndfile 1.1 ou mais novo)
+    if pw_play:
+        return [pw_play]
+    paplay = achar("paplay")  # PulseAudio
+    if paplay:
+        return [paplay]
     return None
 
 
@@ -93,18 +122,101 @@ def cmd_voz_sistema(arq):
     espeak = achar("espeak-ng") or achar("espeak")
     if espeak:
         return [espeak, "-v", "pt-br", "-f", arq]
+    spd_say = achar("spd-say")  # speech-dispatcher, comum no Ubuntu
+    if spd_say:
+        return [spd_say, "-w", "-l", "pt-BR", "-e"]  # -e: lê o texto do stdin
     return None
 
 
 def descrever_motor():
+    edge, stream, arquivo = cmd_edge(), cmd_tocador(), cmd_tocador_arquivo()
+    if edge and stream:
+        return f"edge-tts + {os.path.basename(stream[0])}"
+    if edge and arquivo:
+        return f"edge-tts + {os.path.basename(arquivo[0])} (em pedaços)"
     faltando = []
-    if not cmd_edge():
+    if not edge:
         faltando.append("edge-tts")
-    if not cmd_tocador():
-        faltando.append("ffplay ou mpv")
-    if not faltando:
-        return "edge-tts"
-    return f"voz do sistema (falta {' e '.join(faltando)})"
+    if not (stream or arquivo):
+        faltando.append("um tocador de áudio")
+    reserva = cmd_voz_sistema("-")
+    nome = os.path.basename(reserva[0]) if reserva else "nenhuma"
+    return f"voz do sistema: {nome} (falta {' e '.join(faltando)})"
+
+
+# ---------------------------------------------------------------- instalação
+
+def registrar(msg):
+    """Guarda erros do processo de fundo, que não tem terminal para mostrar."""
+    try:
+        BASE.mkdir(parents=True, exist_ok=True)
+        linhas = LOG.read_text().splitlines() if LOG.exists() else []
+        linhas.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}")
+        LOG.write_text("\n".join(linhas[-LINHAS_DE_LOG:]) + "\n")
+    except Exception:
+        pass
+
+
+def ultimo_erro():
+    try:
+        return LOG.read_text().splitlines()[-1]
+    except Exception:
+        return ""
+
+
+def _rodar(cmd, nome):
+    try:
+        r = subprocess.run(cmd, stdin=DEVNULL, capture_output=True, text=True, timeout=300)
+    except Exception as e:
+        registrar(f"instalar edge-tts via {nome}: {e}")
+        return False
+    if r.returncode != 0:
+        detalhe = (r.stderr or r.stdout).strip().replace("\n", " ")[-300:]
+        registrar(f"instalar edge-tts via {nome}: {detalhe}")
+    return r.returncode == 0
+
+
+def _instalar_venv():
+    shutil.rmtree(VENV, ignore_errors=True)
+    BASE.mkdir(parents=True, exist_ok=True)
+    if not _rodar([sys.executable, "-m", "venv", str(VENV)], "venv"):
+        shutil.rmtree(VENV, ignore_errors=True)
+        return False
+    return _rodar([str(VENV / "bin" / "python"), "-m", "pip", "install", "--quiet", "edge-tts"], "venv/pip")
+
+
+def meios_de_instalacao():
+    """Formas de instalar o edge-tts sem sudo, na ordem em que são tentadas.
+
+    Cada item: (nome, comando mostrado ao usuário, função que instala).
+    """
+    meios = []
+    uv = achar("uv")
+    if uv:
+        meios.append(("uv", "uv tool install edge-tts",
+                      lambda: _rodar([uv, "tool", "install", "edge-tts"], "uv")))
+    pipx = achar("pipx")
+    if pipx:
+        meios.append(("pipx", "pipx install edge-tts",
+                      lambda: _rodar([pipx, "install", "edge-tts"], "pipx")))
+    meios.append(("ambiente virtual próprio", f"python3 -m venv {VENV} e pip install edge-tts nele",
+                  _instalar_venv))
+    meios.append(("pip --user", "python3 -m pip install --user edge-tts", lambda: _rodar(
+        [sys.executable, "-m", "pip", "install", "--user", "--quiet", "edge-tts"], "pip --user")))
+    return meios
+
+
+def instalar_edge():
+    """Instala o edge-tts sem sudo. Só roda a pedido do usuário (/ouvir instalar sim).
+
+    Devolve o meio usado, ou None se nada deu certo.
+    """
+    if cmd_edge():
+        return "já estava instalado"
+    for nome, _, instalar in meios_de_instalacao():
+        if instalar() and cmd_edge():
+            return nome
+    return None
 
 
 # ---------------------------------------------------------------- estado
@@ -214,6 +326,12 @@ def parar():
     except Exception:
         pass
     PID.unlink(missing_ok=True)
+    # o spd-say entrega o texto ao speech-dispatcher, que segue falando mesmo com o processo morto
+    if (FALA / "usando-spd-say").exists():
+        spd_say = achar("spd-say")
+        if spd_say:
+            subprocess.run([spd_say, "-C"], stdout=DEVNULL, stderr=DEVNULL)
+        (FALA / "usando-spd-say").unlink(missing_ok=True)
 
 
 def falar(texto):
@@ -229,24 +347,105 @@ def falar(texto):
     PID.write_text(str(p.pid))  # sessão nova: pgid == pid
 
 
-def tocar(arq):
-    """Processo de fundo: o edge-tts gera em streaming e o tocador toca o que chega."""
-    c = config()
-    edge, tocador = cmd_edge(), cmd_tocador()
-    ok = False
-    if edge and tocador:
-        gerador = subprocess.Popen(
-            edge + ["--voice", c["voz"], f"--rate={int(c['vel']):+d}%", "-f", arq],
-            stdin=DEVNULL, stdout=subprocess.PIPE, stderr=DEVNULL,
-        )
-        player = subprocess.Popen(tocador, stdin=gerador.stdout, stdout=DEVNULL, stderr=DEVNULL)
-        gerador.stdout.close()
-        ok = gerador.wait() == 0
-        player.wait()
+def pedacos(texto, limite=TAMANHO_PEDACO):
+    """Agrupa as linhas em pedaços pequenos: o primeiro sai rápido e a fala começa logo."""
+    saida, atual = [], ""
+    for linha in texto.splitlines():
+        if atual and len(atual) + len(linha) + 1 > limite:
+            saida.append(atual)
+            atual = ""
+        atual = f"{atual}\n{linha}" if atual else linha
+    if atual:
+        saida.append(atual)
+    return saida
+
+
+def _parametros_edge(c):
+    return ["--voice", c["voz"], f"--rate={int(c['vel']):+d}%"]
+
+
+def tocar_streaming(edge, tocador, c, arq):
+    """O edge-tts gera em streaming e o tocador toca o que chega."""
+    gerador = subprocess.Popen(edge + _parametros_edge(c) + ["-f", str(arq)],
+                               stdin=DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    player = subprocess.Popen(tocador, stdin=gerador.stdout, stdout=DEVNULL, stderr=DEVNULL)
+    gerador.stdout.close()
+    erro = gerador.stderr.read().decode(errors="replace").strip()
+    ok = gerador.wait() == 0
+    player.wait()
     if not ok:
-        reserva = cmd_voz_sistema(arq)
-        if reserva:
-            subprocess.run(reserva, stdout=DEVNULL, stderr=DEVNULL)
+        registrar(f"edge-tts falhou: {erro[-300:]}")
+    return ok
+
+
+def tocar_em_pedacos(edge, tocador, c, texto):
+    """Sem tocador de streaming: gera o pedaço seguinte enquanto o atual toca.
+
+    Devolve o texto que ficou sem ler (vazio quando deu tudo certo), para a
+    voz do sistema continuar dali se o edge-tts parar no meio.
+    """
+    partes = pedacos(texto)
+
+    def gerar(i):
+        entrada, saida = FALA / f"pedaco{i}.txt", FALA / f"pedaco{i}.mp3"
+        entrada.write_text(partes[i])
+        p = subprocess.Popen(edge + _parametros_edge(c) + ["-f", str(entrada), "--write-media", str(saida)],
+                             stdin=DEVNULL, stdout=DEVNULL, stderr=subprocess.PIPE)
+        return p, saida
+
+    def esperar(p):
+        erro = p.stderr.read().decode(errors="replace").strip()
+        if p.wait() != 0:
+            registrar(f"edge-tts falhou: {erro[-300:]}")
+            return False
+        return True
+
+    gerando, audio = gerar(0)
+    for i in range(len(partes)):
+        if not esperar(gerando) or not audio.exists():
+            return "\n".join(partes[i:])
+        player = subprocess.Popen(tocador + [str(audio)], stdin=DEVNULL, stdout=DEVNULL, stderr=subprocess.PIPE)
+        if i + 1 < len(partes):
+            gerando, proximo = gerar(i + 1)
+        erro_player = player.stderr.read().decode(errors="replace").strip()
+        if player.wait() != 0:
+            registrar(f"{os.path.basename(tocador[0])} falhou: {erro_player[-300:]}")
+            return "\n".join(partes[i:])
+        if i + 1 < len(partes):
+            audio = proximo
+    return ""
+
+
+def falar_com_voz_do_sistema(texto):
+    arq = FALA / "reserva.txt"
+    arq.write_text(texto)
+    reserva = cmd_voz_sistema(str(arq))
+    if not reserva:
+        registrar("sem voz do sistema para a leitura de reserva (say, espeak-ng ou spd-say)")
+        return
+    if os.path.basename(reserva[0]) == "spd-say":
+        (FALA / "usando-spd-say").touch()
+    with open(arq, "rb") as entrada:  # o spd-say lê do stdin; say e espeak leem o arquivo
+        subprocess.run(reserva, stdin=entrada, stdout=DEVNULL, stderr=DEVNULL)
+
+
+def tocar(arq):
+    """Processo de fundo da leitura."""
+    c = config()
+    texto = Path(arq).read_text()
+    edge = cmd_edge()  # nunca instala aqui: instalar é só a pedido (/ouvir instalar sim)
+    resto = texto
+    if edge:
+        stream, arquivo = cmd_tocador(), cmd_tocador_arquivo()
+        if stream:
+            if tocar_streaming(edge, stream, c, arq):
+                resto = ""
+        elif arquivo:
+            resto = tocar_em_pedacos(edge, arquivo, c, texto)
+        else:
+            registrar("sem tocador de áudio: instale o ffmpeg (ffplay), o mpv ou o pipewire (pw-play)")
+    if resto.strip():
+        falar_com_voz_do_sistema(resto)
     try:
         if int(PID.read_text()) == os.getpid():
             PID.unlink()
@@ -292,6 +491,42 @@ def listar_vozes():
     return VOZES_CONHECIDAS
 
 
+def aviso_antes_de_ler():
+    """O que avisar ao usuário antes de mandar ler. Começa com "não" quando não há como falar."""
+    edge = cmd_edge()
+    tocador = cmd_tocador() or cmd_tocador_arquivo()
+    if edge and tocador:
+        return ""
+    # daqui em diante a leitura depende da voz do sistema
+    reserva = cmd_voz_sistema("-")
+    if not reserva:
+        if not tocador:
+            return ("não há como tocar áudio nesta máquina: instale o ffmpeg "
+                    "(sudo apt install ffmpeg ou brew install ffmpeg) e rode /ouvir de novo")
+        return ("não há edge-tts nem voz do sistema para ler: "
+                "veja o que seria instalado com /ouvir instalar")
+    nome = os.path.basename(reserva[0])
+    if not tocador:
+        return (f"Sem tocador de áudio, a leitura usa a voz do sistema ({nome}). "
+                "Para a voz neural, instale o ffmpeg. ")
+    return (f"O edge-tts não está instalado, então a leitura usa a voz do sistema ({nome}). "
+            "Para a voz neural, veja o que seria instalado com /ouvir instalar. ")
+
+
+def plano_de_instalacao():
+    """Texto mostrado antes de instalar: o que, como, de onde e onde fica."""
+    meios = meios_de_instalacao()
+    primeiro = meios[0]
+    reservas = ", ".join(m[0] for m in meios[1:])
+    tocador = cmd_tocador() or cmd_tocador_arquivo()
+    falta_tocador = "" if tocador else (
+        " Falta também um tocador de áudio, que precisa de sudo e fica por sua conta: "
+        "sudo apt install ffmpeg (Linux) ou brew install ffmpeg (macOS).")
+    return (f"para a voz neural falta o edge-tts. Vou instalá-lo sem sudo com: {primeiro[1]} "
+            f"(se falhar, tento {reservas}). O pacote vem do PyPI e, ao ler, o texto vai para o "
+            f"serviço de voz online da Microsoft.{falta_tocador} Para confirmar: /ouvir instalar sim")
+
+
 def ctl(sid, args):
     acao = args[0] if args else "ler"
     c = config()
@@ -303,11 +538,16 @@ def ctl(sid, args):
             print(f"{MARCA} nada para ler ainda: a próxima resposta do Claude fica guardada")
             return
         texto = limpar(f.read_text())
+        aviso = aviso_antes_de_ler()
+        if aviso.startswith("não"):
+            print(f"{MARCA} {aviso}")
+            return
         falar(texto)
         palavras_por_min = 160 * (1 + int(c["vel"]) / 100)
         mins = max(1, round(len(texto.split()) / palavras_por_min))
-        print(f"{MARCA} lendo a última resposta (~{mins} min, {c['voz']}). "
-              "Para interromper: /ouvir parar")
+        voz = c["voz"] if not aviso else "voz do sistema"
+        print(f"{MARCA} lendo a última resposta (~{mins} min, {voz}). "
+              f"{aviso}Para interromper: /ouvir parar")
 
     elif acao == "parar":
         parar()
@@ -351,11 +591,36 @@ def ctl(sid, args):
     elif acao == "status":
         auto = "LIGADA" if (AUTO / k).exists() else "desligada"
         guardada = "sim" if sid and (MSG / f"{sid}.md").exists() else "não"
+        erro = ultimo_erro()
         print(f"{MARCA} {descrever_motor()} | {c['voz']} | vel {int(c['vel']):+d}% | "
-              f"automática {auto} | resposta guardada nesta sessão: {guardada}")
+              f"automática {auto} | resposta guardada nesta sessão: {guardada}"
+              + (f" | último erro: {erro}" if erro else ""))
+
+    elif acao == "instalar":
+        if cmd_edge():
+            tocador = cmd_tocador() or cmd_tocador_arquivo()
+            print(f"{MARCA} o edge-tts já está instalado" + (
+                f" e o áudio sai pelo {os.path.basename(tocador[0])}" if tocador else
+                "; falta um tocador de áudio: sudo apt install ffmpeg (Linux) ou brew install ffmpeg (macOS)"))
+            return
+        if args[1:2] != ["sim"]:  # instalar só com a confirmação explícita do usuário
+            print(f"{MARCA} {plano_de_instalacao()}")
+            return
+        meio = instalar_edge()
+        if not meio:
+            print(f"{MARCA} não consegui instalar o edge-tts (uv, pipx, venv e pip falharam). "
+                  f"Detalhes em {LOG}")
+            return
+        tocador = cmd_tocador() or cmd_tocador_arquivo()
+        if not tocador:
+            print(f"{MARCA} edge-tts ok ({meio}), mas falta um tocador de áudio: "
+                  "sudo apt install ffmpeg (Linux) ou brew install ffmpeg (macOS)")
+            return
+        LOG.unlink(missing_ok=True)
+        print(f"{MARCA} pronto: edge-tts ({meio}) + {os.path.basename(tocador[0])}")
 
     else:
-        print(f"{MARCA} uso: /ouvir [parar | on | off | status | voz NOME | vel N | texto]")
+        print(f"{MARCA} uso: /ouvir [parar | on | off | status | instalar [sim] | voz NOME | vel N | texto]")
 
 
 def main():

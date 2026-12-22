@@ -1,6 +1,6 @@
 ---
 description: Lê em voz alta a última resposta do Claude (edge-tts)
-argument-hint: "[parar | on | off | status | voz NOME | vel N | texto]"
+argument-hint: "[parar | on | off | status | instalar [sim] | voz NOME | vel N | texto]"
 allowed-tools: ["Bash(${CLAUDE_PLUGIN_ROOT}/scripts/tts.py:*)"]
 ---
 
